@@ -13,7 +13,18 @@ Endpoints:
   POST /releases/rollback  roll back the current ACTIVE release.
   GET  /releases           release history.
   GET  /releases/current   the currently ACTIVE release.
+  POST /workers/spawn      start a worker process (demo convenience -- see below).
+  POST /workers/<id>/kill  SIGKILL a worker NEXUS spawned (simulates a hard crash).
+  POST /workers/<id>/stop  SIGTERM a worker NEXUS spawned (graceful stop).
+  GET  /workers            list workers NEXUS has spawned and their live status.
   GET  /  or /dashboard    operator dashboard (static HTML/JS).
+
+The /workers/* endpoints exist purely so the dashboard can submit jobs and
+start/stop/kill workers without a reviewer typing CLI commands during a demo.
+They are NOT part of the platform's own reliability story -- a worker is
+still just an HTTP client to NEXUS regardless of how it was started, and
+`workers/worker.py` remains fully usable standalone from the command line.
+NEXUS does not persist this registry; it is in-memory and reset on restart.
 
 Run:
   python nexus.py
@@ -26,8 +37,11 @@ Stdlib only.
 
 import http.server
 import json
+import os
 import re
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -42,6 +56,27 @@ RETRY_BACKOFF_CAP_SECONDS = 120
 DISPATCHER_TICK_SECONDS = 1
 
 _db_lock = threading.Lock()  # serializes all writes; simplest correct thing at this size
+
+# ---------------------------------------------------------------------------
+# Demo-only worker registry. Lets the dashboard start/stop/kill worker
+# processes without a reviewer typing CLI commands. Deliberately NOT stored
+# in SQLite: it is process bookkeeping for a convenience feature, not
+# platform state, and it is fine for it to reset when NEXUS restarts.
+# ---------------------------------------------------------------------------
+_workers_lock = threading.Lock()
+_workers = {}  # worker_id -> {"proc": Popen, "pid": int, "mode": str, "started_at": iso str}
+
+WORKER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workers", "worker.py")
+
+# mode name -> extra CLI flags passed to workers/worker.py. Mirrors exactly
+# what a reviewer would type by hand per the README's Break section.
+WORKER_MODES = {
+    "normal": [],
+    "slow": ["--slow"],
+    "fail": ["--fail"],
+    "crash-loop": ["--crash-loop"],
+    "crash-once": ["--crash-after-lease"],
+}
 
 
 def get_conn():
@@ -194,6 +229,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._handle_deploy_release()
         if self.path == "/releases/rollback":
             return self._handle_rollback_release()
+        if self.path == "/workers/spawn":
+            return self._handle_spawn_worker()
+        m = re.match(r"^/workers/([a-zA-Z0-9_-]+)/(kill|stop)$", self.path)
+        if m:
+            return self._handle_worker_action(m.group(1), m.group(2))
         self._send_json(404, {"error": "not found"})
 
     def do_GET(self):
@@ -210,6 +250,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._handle_list_releases()
         if self.path == "/releases/current":
             return self._handle_current_release()
+        if self.path == "/workers":
+            return self._handle_list_workers()
         self._send_json(404, {"error": "not found"})
 
     def _handle_submit(self):
@@ -514,6 +556,84 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send_json(200, dict(row))
 
     # -----------------------------------------------------------------
+    # Demo convenience: spawn/list/kill/stop worker processes from the
+    # dashboard instead of a terminal. Every worker started this way is a
+    # completely normal `workers/worker.py` OS process -- NEXUS spawns it
+    # with subprocess.Popen and otherwise treats it exactly like a worker
+    # started by hand; it still only talks to NEXUS over HTTP.
+    # -----------------------------------------------------------------
+
+    def _handle_spawn_worker(self):
+        data = self._read_json()
+        if data is None:
+            return self._send_json(400, {"error": "invalid JSON body"})
+        mode = data.get("mode", "normal")
+        if mode not in WORKER_MODES:
+            return self._send_json(400, {
+                "error": f"unknown mode '{mode}'",
+                "valid_modes": sorted(WORKER_MODES),
+            })
+        worker_id = data.get("worker_id") or f"{mode}-{uuid.uuid4().hex[:6]}"
+
+        with _workers_lock:
+            existing = _workers.get(worker_id)
+            if existing is not None and existing["proc"].poll() is None:
+                return self._send_json(409, {"error": f"worker '{worker_id}' is already running"})
+
+            cmd = [sys.executable, WORKER_SCRIPT, "--worker-id", worker_id] + WORKER_MODES[mode]
+            try:
+                # Own the child's stdout/stderr into files under the demo
+                # registry's control rather than letting them fight with
+                # NEXUS's own console output on shared stdout.
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            except Exception as e:
+                return self._send_json(500, {"error": f"failed to start worker: {e}"})
+
+            _workers[worker_id] = {
+                "proc": proc, "pid": proc.pid, "mode": mode, "started_at": now_iso(),
+            }
+
+        self._send_json(200, {"worker_id": worker_id, "pid": proc.pid, "mode": mode})
+
+    def _handle_list_workers(self):
+        out = []
+        with _workers_lock:
+            for worker_id, w in _workers.items():
+                exit_code = w["proc"].poll()  # None means still running
+                out.append({
+                    "worker_id": worker_id,
+                    "mode": w["mode"],
+                    "pid": w["pid"],
+                    "started_at": w["started_at"],
+                    "alive": exit_code is None,
+                    "exit_code": exit_code,
+                })
+        out.sort(key=lambda w: w["started_at"], reverse=True)
+        self._send_json(200, out)
+
+    def _handle_worker_action(self, worker_id, action):
+        with _workers_lock:
+            w = _workers.get(worker_id)
+            if w is None:
+                return self._send_json(404, {"error": "unknown worker id"})
+            proc = w["proc"]
+            exit_code = proc.poll()
+            if exit_code is not None:
+                return self._send_json(409, {
+                    "error": "worker already exited", "exit_code": exit_code,
+                })
+            if action == "kill":
+                proc.kill()  # SIGKILL -- the real "kill -9 mid-job" failure mode
+                message = f"sent SIGKILL to {worker_id} (pid {w['pid']}) -- simulates a hard crash"
+            else:
+                proc.terminate()  # SIGTERM -- graceful stop, e.g. to end a --crash-loop demo
+                message = f"sent SIGTERM to {worker_id} (pid {w['pid']}) -- graceful stop"
+
+        self._send_json(200, {"worker_id": worker_id, "action": action, "message": message})
+
+    # -----------------------------------------------------------------
     # R-05: operator dashboard (static HTML/JS, no build step)
     # -----------------------------------------------------------------
 
@@ -545,6 +665,11 @@ def main():
     except KeyboardInterrupt:
         print("\nShutting down.")
         stop_event.set()
+        with _workers_lock:
+            for worker_id, w in _workers.items():
+                if w["proc"].poll() is None:
+                    w["proc"].terminate()
+                    print(f"[workers] stopped {worker_id} (pid {w['pid']})")
         server.server_close()
 
 

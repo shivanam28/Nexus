@@ -69,6 +69,11 @@
   .count-chip .lbl { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; }
   .dead-letter-panel { margin: 12px 24px 0 24px; }
   .dead-letter-panel table tr { cursor: pointer; }
+
+  .demo-controls { margin: 12px 24px 0 24px; display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .demo-controls { grid-template-columns: 1fr; } }
+  .demo-controls .row:last-of-type { margin-bottom: 0; }
+  .demo-controls button { margin-bottom: 4px; }
 </style>
 </head>
 <body>
@@ -96,6 +101,42 @@
     <thead><tr><th>Job</th><th>Type</th><th>Attempts</th><th>Last error</th><th>Since</th></tr></thead>
     <tbody id="dead-letter-body"></tbody>
   </table>
+</div>
+
+<div class="demo-controls">
+  <div class="panel">
+    <h2>Submit a job</h2>
+    <div id="submit-flash"></div>
+    <div class="row">
+      <input type="text" id="job-type-input" placeholder="type" value="demo">
+      <input type="text" id="job-key-input" placeholder="idempotency key (optional)">
+    </div>
+    <div class="row">
+      <input type="text" id="job-body-input" placeholder='body JSON, e.g. {"n": 1}' value="{}">
+    </div>
+    <div class="row">
+      <button onclick="submitJob()">Submit</button>
+      <button class="secondary" onclick="submitJobRetryDemo()">Submit twice (R-03 demo)</button>
+    </div>
+    <div class="reason">"Submit twice" sends the same idempotency key back to back — one job should be created either way.</div>
+  </div>
+
+  <div class="panel">
+    <h2>Workers</h2>
+    <div id="workers-flash"></div>
+    <div class="row" style="flex-wrap: wrap;">
+      <button onclick="spawnWorker('normal')">+ Normal</button>
+      <button class="secondary" onclick="spawnWorker('slow')">+ Slow</button>
+      <button class="secondary" onclick="spawnWorker('fail')">+ Fails on purpose</button>
+      <button class="danger" onclick="spawnWorker('crash-loop')">+ Crash-loop</button>
+      <button class="danger" onclick="spawnWorker('crash-once')">+ Crash once</button>
+    </div>
+    <div id="workers-empty" class="empty">No workers started from this dashboard yet.</div>
+    <table id="workers-table">
+      <thead><tr><th>Worker</th><th>Mode</th><th>PID</th><th>Status</th><th>Uptime</th><th></th></tr></thead>
+      <tbody id="workers-body"></tbody>
+    </table>
+  </div>
 </div>
 
 <main>
@@ -379,13 +420,150 @@ function tickClock() {
   document.getElementById('clock').textContent = new Date().toLocaleString();
 }
 
+// --- Submit a job -----------------------------------------------------
+
+function readJobForm() {
+  const type = document.getElementById('job-type-input').value.trim() || 'demo';
+  let body;
+  try {
+    body = JSON.parse(document.getElementById('job-body-input').value || '{}');
+  } catch (e) {
+    flash('submit-flash', 'Body is not valid JSON.', false);
+    return null;
+  }
+  const key = document.getElementById('job-key-input').value.trim();
+  return { type, body, key: key || null };
+}
+
+async function submitJob() {
+  const form = readJobForm();
+  if (!form) return;
+  const payload = { type: form.type, body: form.body };
+  if (form.key) payload.idempotency_key = form.key;
+  try {
+    const res = await fetch('/jobs', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (res.status === 200) {
+      const dup = data.duplicate ? ' (duplicate key — returned the existing job, no new job created)' : '';
+      flash('submit-flash', `Submitted <code>${data.id.slice(0,8)}...</code>${dup}`, true);
+    } else {
+      flash('submit-flash', data.error || 'Submit failed.', false);
+    }
+  } catch (e) {
+    flash('submit-flash', 'Submit failed: ' + e, false);
+  }
+}
+
+// Sends the same idempotency key twice in a row -- the in-browser version
+// of `producer.py --retry-demo`, so R-03 can be shown without a terminal.
+async function submitJobRetryDemo() {
+  const form = readJobForm();
+  if (!form) return;
+  const key = form.key || ('demo-' + Date.now());
+  document.getElementById('job-key-input').value = key;
+  const payload = { type: form.type, body: form.body, idempotency_key: key };
+  try {
+    const post = () => fetch('/jobs', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).then(r => r.json());
+    const [d1, d2] = [await post(), await post()];
+    if (d1.id === d2.id && d2.duplicate === true) {
+      flash('submit-flash',
+        `Sent the same request twice: both resolved to job <code>${d1.id.slice(0,8)}...</code> — only one job was created.`,
+        true);
+    } else {
+      flash('submit-flash', 'Unexpected: the two submits did not resolve to the same job.', false);
+    }
+  } catch (e) {
+    flash('submit-flash', 'Retry demo failed: ' + e, false);
+  }
+}
+
+// --- Workers ------------------------------------------------------------
+// Spawns real workers/worker.py OS processes via NEXUS (see /workers/spawn
+// server-side) so kill/crash/slow demos don't need a separate terminal.
+
+async function spawnWorker(mode) {
+  try {
+    const res = await fetch('/workers/spawn', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode }),
+    });
+    const data = await res.json();
+    if (res.status === 200) {
+      flash('workers-flash', `Started <code>${data.worker_id}</code> (${data.mode}, pid ${data.pid}).`, true);
+      refreshWorkers();
+    } else {
+      flash('workers-flash', data.error || 'Failed to start worker.', false);
+    }
+  } catch (e) {
+    flash('workers-flash', 'Failed to start worker: ' + e, false);
+  }
+}
+
+async function workerAction(workerId, action) {
+  try {
+    const res = await fetch(`/workers/${encodeURIComponent(workerId)}/${action}`, { method: 'POST' });
+    const data = await res.json();
+    if (res.status === 200) {
+      flash('workers-flash', data.message, true);
+    } else {
+      flash('workers-flash', data.error || 'Action failed.', false);
+    }
+  } catch (e) {
+    flash('workers-flash', 'Action failed: ' + e, false);
+  }
+  refreshWorkers();
+}
+
+async function refreshWorkers() {
+  try {
+    const res = await fetch('/workers');
+    const rows = await res.json();
+    const body = document.getElementById('workers-body');
+    const empty = document.getElementById('workers-empty');
+    if (rows.length === 0) {
+      empty.style.display = 'block';
+      body.innerHTML = '';
+      return;
+    }
+    empty.style.display = 'none';
+    body.innerHTML = rows.map(w => {
+      const uptimeSec = Math.round((Date.now() - new Date(w.started_at).getTime()) / 1000);
+      const status = w.alive
+        ? `<span class="badge LEASED">running</span>`
+        : `<span class="badge DEAD_LETTER">exited (${w.exit_code})</span>`;
+      const actions = w.alive
+        ? `<button class="danger" onclick="workerAction('${w.worker_id}','kill')">Kill -9</button>
+           <button class="secondary" onclick="workerAction('${w.worker_id}','stop')">Stop</button>`
+        : '';
+      return `<tr>
+        <td><code>${w.worker_id}</code></td>
+        <td>${w.mode}</td>
+        <td>${w.pid}</td>
+        <td>${status}</td>
+        <td>${w.alive ? fmtDuration(uptimeSec) : '—'}</td>
+        <td>${actions}</td>
+      </tr>`;
+    }).join('');
+  } catch (e) {
+    console.error('workers poll failed', e);
+  }
+}
+
 refreshSummary();
 refreshEvents();
 refreshReleases();
+refreshWorkers();
 tickClock();
 setInterval(refreshSummary, POLL_MS);
 setInterval(refreshEvents, POLL_MS);
 setInterval(refreshReleases, POLL_MS);
+setInterval(refreshWorkers, POLL_MS);
 setInterval(tickClock, 1000);
 </script>
 
