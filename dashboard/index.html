@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NEXUS — Operator Dashboard</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --border: #2a2f3a; --text: #e6e8ec; --muted: #8b93a3;
+    --done: #3fb950; --dead: #f85149; --leased: #58a6ff; --pending: #d29922; --retry: #d29922;
+    --superseded: #8b93a3; --active: #3fb950; --rolled: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: -apple-system, Segoe UI, Roboto, sans-serif; }
+  header { padding: 16px 24px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; }
+  header h1 { font-size: 18px; margin: 0; letter-spacing: 0.5px; }
+  header .sub { color: var(--muted); font-size: 12px; }
+  main { display: grid; grid-template-columns: 1.3fr 1fr; gap: 16px; padding: 20px 24px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+  .panel h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); margin: 0 0 12px 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  td { padding: 6px 8px; border-bottom: 1px solid #1e222b; vertical-align: top; }
+  tr:hover td { background: #1c2029; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; }
+  .badge.DONE { background: rgba(63,185,80,0.15); color: var(--done); }
+  .badge.DEAD_LETTER { background: rgba(248,81,73,0.15); color: var(--dead); }
+  .badge.LEASED { background: rgba(88,166,255,0.15); color: var(--leased); }
+  .badge.PENDING { background: rgba(210,153,34,0.15); color: var(--pending); }
+  .badge.RETRY_WAIT { background: rgba(210,153,34,0.15); color: var(--retry); }
+  .badge.ACTIVE { background: rgba(63,185,80,0.15); color: var(--active); }
+  .badge.SUPERSEDED { background: rgba(139,147,163,0.15); color: var(--superseded); }
+  .badge.ROLLED_BACK { background: rgba(248,81,73,0.15); color: var(--rolled); }
+  .reason { color: var(--muted); font-size: 12px; }
+  input, button { font-family: inherit; font-size: 13px; }
+  input[type=text] { background: #0f1115; border: 1px solid var(--border); color: var(--text); padding: 6px 8px; border-radius: 6px; width: 100%; }
+  button { background: #1f6feb; border: none; color: white; padding: 6px 12px; border-radius: 6px; cursor: pointer; }
+  button.secondary { background: #30363d; }
+  button.danger { background: #b42318; }
+  button:hover { filter: brightness(1.1); }
+  .row { display: flex; gap: 8px; margin-bottom: 8px; }
+  .job-detail { font-size: 13px; }
+  .job-detail div { margin-bottom: 4px; }
+  .job-detail .k { color: var(--muted); display: inline-block; width: 110px; }
+  .empty { color: var(--muted); font-size: 12px; padding: 12px 0; text-align: center; }
+  .flash { font-size: 12px; padding: 8px; border-radius: 6px; margin-bottom: 8px; }
+  .flash.ok { background: rgba(63,185,80,0.12); color: var(--done); }
+  .flash.err { background: rgba(248,81,73,0.12); color: var(--dead); }
+  .release-row { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid #1e222b; }
+  .release-row:last-child { border-bottom: none; }
+  code { background: #0f1115; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+
+  /* Status banner: the first thing a reviewer should see, answering
+     "what's wrong / since when" without clicking anything. */
+  .status-banner { margin: 20px 24px 0 24px; padding: 14px 18px; border-radius: 8px; border: 1px solid var(--border);
+                    display: flex; align-items: center; gap: 14px; font-size: 14px; }
+  .status-banner.ok { background: rgba(63,185,80,0.10); border-color: rgba(63,185,80,0.3); }
+  .status-banner.warn { background: rgba(210,153,34,0.10); border-color: rgba(210,153,34,0.35); }
+  .status-banner.bad { background: rgba(248,81,73,0.10); border-color: rgba(248,81,73,0.35); }
+  .status-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+  .status-dot.ok { background: var(--done); }
+  .status-dot.warn { background: var(--pending); }
+  .status-dot.bad { background: var(--dead); }
+  .status-headline { font-weight: 600; }
+  .status-sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .counts-row { display: flex; gap: 10px; margin-left: auto; flex-wrap: wrap; }
+  .count-chip { display: flex; flex-direction: column; align-items: center; padding: 4px 10px; border-radius: 6px; background: #0f1115; border: 1px solid var(--border); min-width: 64px; }
+  .count-chip .n { font-size: 16px; font-weight: 700; }
+  .count-chip .lbl { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; }
+  .dead-letter-panel { margin: 12px 24px 0 24px; }
+  .dead-letter-panel table tr { cursor: pointer; }
+</style>
+</head>
+<body>
+
+<header>
+  <div>
+    <h1>NEXUS</h1>
+    <div class="sub">operator dashboard — read-only job/event view, release control</div>
+  </div>
+  <div class="sub" id="clock"></div>
+</header>
+
+<div id="status-banner" class="status-banner ok">
+  <div class="status-dot ok"></div>
+  <div>
+    <div class="status-headline" id="status-headline">Checking status…</div>
+    <div class="status-sub" id="status-sub"></div>
+  </div>
+  <div class="counts-row" id="counts-row"></div>
+</div>
+
+<div id="dead-letter-panel" class="panel dead-letter-panel" style="display:none;">
+  <h2>Dead-lettered jobs — need an operator</h2>
+  <table>
+    <thead><tr><th>Job</th><th>Type</th><th>Attempts</th><th>Last error</th><th>Since</th></tr></thead>
+    <tbody id="dead-letter-body"></tbody>
+  </table>
+</div>
+
+<main>
+  <div class="panel">
+    <h2>Recent Events</h2>
+    <div id="events-empty" class="empty" style="display:none;">No events yet. Submit a job to see activity here.</div>
+    <table id="events-table">
+      <thead><tr><th>Time</th><th>Job</th><th>Transition</th><th>Reason</th></tr></thead>
+      <tbody id="events-body"></tbody>
+    </table>
+  </div>
+
+  <div>
+    <div class="panel" style="margin-bottom:16px;">
+      <h2>Look up a job</h2>
+      <div class="row">
+        <input type="text" id="job-id-input" placeholder="paste a job id...">
+        <button onclick="lookupJob()">Look up</button>
+      </div>
+      <div id="job-flash"></div>
+      <div id="job-detail"></div>
+    </div>
+
+    <div class="panel">
+      <h2>Release</h2>
+      <div id="release-flash"></div>
+      <div id="current-release" class="empty">No active release.</div>
+      <div class="row" style="margin-top:12px;">
+        <input type="text" id="version-input" placeholder="version, e.g. v1.2.3">
+        <button onclick="deployRelease()">Deploy</button>
+      </div>
+      <div class="row">
+        <button class="danger" onclick="rollbackRelease()" style="width:100%;">Roll back current release</button>
+      </div>
+      <h2 style="margin-top:16px;">Release history</h2>
+      <div id="release-history"></div>
+    </div>
+  </div>
+</main>
+
+<script>
+const POLL_MS = 2000;
+
+function fmtTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return d.toLocaleTimeString();
+}
+
+function badge(status) {
+  return `<span class="badge ${status}">${status}</span>`;
+}
+
+// For a point in time that has passed (e.g. "last updated"): "16s ago".
+function fmtAgo(seconds) {
+  if (seconds == null) return '—';
+  if (seconds < 60) return `${seconds}s ago`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m ago`;
+}
+
+// For a duration/span (e.g. "has been waiting for..."): "16s", "1m".
+function fmtDuration(seconds) {
+  if (seconds == null) return '—';
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+}
+
+// The 90-second guess (R-12): this one function decides, in plain language,
+// what's wrong and since when, before anything else on the page. Priority:
+// dead-lettered jobs (needs a human) beats a growing backlog (might resolve
+// itself) beats "all clear."
+async function refreshSummary() {
+  try {
+    const res = await fetch('/jobs/summary');
+    const s = await res.json();
+
+    const banner = document.getElementById('status-banner');
+    const headline = document.getElementById('status-headline');
+    const sub = document.getElementById('status-sub');
+    const dot = banner.querySelector('.status-dot');
+
+    let level = 'ok';
+    if (s.dead_letter_count > 0) {
+      level = 'bad';
+      headline.textContent = `${s.dead_letter_count} job${s.dead_letter_count === 1 ? '' : 's'} dead-lettered — needs an operator`;
+      sub.textContent = 'Retries exhausted. See the list below; each shows its last error and how long it has been stuck.';
+    } else if (s.oldest_backlog_age_seconds != null && s.oldest_backlog_age_seconds > 60) {
+      level = 'warn';
+      headline.textContent = `Backlog building: ${s.backlog_count} job(s) waiting`;
+      sub.textContent = `Oldest waiting job has been sitting for ${fmtDuration(s.oldest_backlog_age_seconds)}.`;
+    } else {
+      level = 'ok';
+      headline.textContent = 'All jobs healthy';
+      sub.textContent = s.backlog_count > 0
+        ? `${s.backlog_count} job(s) in normal circulation, oldest waiting ${fmtDuration(s.oldest_backlog_age_seconds)}.`
+        : 'No backlog, no dead-lettered jobs.';
+    }
+    banner.className = `status-banner ${level}`;
+    dot.className = `status-dot ${level}`;
+
+    const countsRow = document.getElementById('counts-row');
+    const order = ['PENDING', 'LEASED', 'RETRY_WAIT', 'DONE', 'DEAD_LETTER'];
+    countsRow.innerHTML = order.map(k => `
+      <div class="count-chip"><div class="n">${s.counts[k] || 0}</div><div class="lbl">${k.replace('_', ' ')}</div></div>
+    `).join('');
+
+    const dlPanel = document.getElementById('dead-letter-panel');
+    const dlBody = document.getElementById('dead-letter-body');
+    if (s.dead_letter_count > 0) {
+      dlPanel.style.display = 'block';
+      dlBody.innerHTML = s.dead_letter.map(j => {
+        const ageSec = Math.round((Date.now() - new Date(j.updated_at).getTime()) / 1000);
+        return `
+        <tr onclick="document.getElementById('job-id-input').value='${j.id}'; lookupJob(); window.scrollTo({top:0,behavior:'smooth'});">
+          <td><code>${j.id.slice(0,8)}...</code></td>
+          <td>${j.type}</td>
+          <td>${j.attempts} / ${j.max_attempts}</td>
+          <td class="reason">${j.last_error || '—'}</td>
+          <td>${fmtAgo(ageSec)}</td>
+        </tr>`;
+      }).join('');
+    } else {
+      dlPanel.style.display = 'none';
+    }
+  } catch (e) {
+    console.error('summary poll failed', e);
+  }
+}
+
+function flash(elId, msg, ok) {
+  const el = document.getElementById(elId);
+  el.innerHTML = `<div class="flash ${ok ? 'ok' : 'err'}">${msg}</div>`;
+  setTimeout(() => { el.innerHTML = ''; }, 5000);
+}
+
+async function refreshEvents() {
+  try {
+    const res = await fetch('/events');
+    const rows = await res.json();
+    const body = document.getElementById('events-body');
+    const empty = document.getElementById('events-empty');
+    if (rows.length === 0) {
+      empty.style.display = 'block';
+      body.innerHTML = '';
+      return;
+    }
+    empty.style.display = 'none';
+    body.innerHTML = rows.map(r => `
+      <tr onclick="document.getElementById('job-id-input').value='${r.job_id}'; lookupJob();" style="cursor:pointer;">
+        <td>${fmtTime(r.created_at)}</td>
+        <td><code>${r.job_id.slice(0,8)}...</code></td>
+        <td>${r.from_status ? r.from_status + ' → ' : ''}${badge(r.to_status)}</td>
+        <td class="reason">${r.reason}</td>
+      </tr>
+    `).join('');
+  } catch (e) {
+    console.error('events poll failed', e);
+  }
+}
+
+async function lookupJob() {
+  const id = document.getElementById('job-id-input').value.trim();
+  if (!id) return;
+  const detailEl = document.getElementById('job-detail');
+  try {
+    const jobRes = await fetch(`/jobs/${id}`);
+    if (jobRes.status === 404) {
+      flash('job-flash', 'Job not found.', false);
+      detailEl.innerHTML = '';
+      return;
+    }
+    const job = await jobRes.json();
+    const eventsRes = await fetch('/events');
+    const allEvents = await eventsRes.json();
+    const jobEvents = allEvents.filter(e => e.job_id === id).reverse();
+
+    detailEl.innerHTML = `
+      <div class="job-detail">
+        <div><span class="k">Status</span> ${badge(job.status)}</div>
+        <div><span class="k">Type</span> ${job.type}</div>
+        <div><span class="k">Attempts</span> ${job.attempts} / ${job.max_attempts}</div>
+        <div><span class="k">Created</span> ${fmtTime(job.created_at)}</div>
+        <div><span class="k">Updated</span> ${fmtTime(job.updated_at)}</div>
+        ${job.last_error ? `<div><span class="k">Last error</span> ${job.last_error}</div>` : ''}
+        ${job.idempotency_key ? `<div><span class="k">Idempotency key</span> <code>${job.idempotency_key}</code></div>` : ''}
+      </div>
+      <h2 style="margin-top:16px;">History</h2>
+      <table><tbody>
+        ${jobEvents.map(e => `
+          <tr>
+            <td style="width:90px;">${fmtTime(e.created_at)}</td>
+            <td>${e.from_status ? e.from_status + ' → ' : ''}${badge(e.to_status)}</td>
+            <td class="reason">${e.reason}</td>
+          </tr>
+        `).join('')}
+      </tbody></table>
+    `;
+  } catch (e) {
+    flash('job-flash', 'Lookup failed: ' + e, false);
+  }
+}
+
+async function refreshReleases() {
+  try {
+    const curRes = await fetch('/releases/current');
+    const curEl = document.getElementById('current-release');
+    if (curRes.status === 404) {
+      curEl.innerHTML = '<div class="empty">No active release.</div>';
+    } else {
+      const cur = await curRes.json();
+      curEl.innerHTML = `
+        <div class="release-row">
+          <div><strong>${cur.version}</strong> ${badge(cur.status)}</div>
+          <div class="reason">deployed ${fmtTime(cur.deployed_at)}</div>
+        </div>
+      `;
+    }
+
+    const histRes = await fetch('/releases');
+    const hist = await histRes.json();
+    const histEl = document.getElementById('release-history');
+    if (hist.length === 0) {
+      histEl.innerHTML = '<div class="empty">No releases yet.</div>';
+    } else {
+      histEl.innerHTML = hist.map(r => `
+        <div class="release-row">
+          <div>${r.version} ${badge(r.status)}</div>
+          <div class="reason">${r.status === 'ROLLED_BACK' ? 'rolled back ' + fmtTime(r.rolled_back_at) : fmtTime(r.deployed_at)}</div>
+        </div>
+      `).join('');
+    }
+  } catch (e) {
+    console.error('releases poll failed', e);
+  }
+}
+
+async function deployRelease() {
+  const version = document.getElementById('version-input').value.trim();
+  if (!version) { flash('release-flash', 'Enter a version first.', false); return; }
+  try {
+    const res = await fetch('/releases', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({version})
+    });
+    const data = await res.json();
+    if (res.status === 200) {
+      flash('release-flash', `Deployed ${data.version}.`, true);
+      document.getElementById('version-input').value = '';
+      refreshReleases();
+    } else {
+      flash('release-flash', data.error || 'Deploy failed.', false);
+    }
+  } catch (e) {
+    flash('release-flash', 'Deploy failed: ' + e, false);
+  }
+}
+
+async function rollbackRelease() {
+  try {
+    const res = await fetch('/releases/rollback', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({reason: 'operator rollback via dashboard'})
+    });
+    const data = await res.json();
+    if (res.status === 200) {
+      flash('release-flash', `Rolled back ${data.rolled_back.version} → now on ${data.now_active.version}.`, true);
+      refreshReleases();
+    } else {
+      flash('release-flash', data.error || 'Rollback failed.', false);
+    }
+  } catch (e) {
+    flash('release-flash', 'Rollback failed: ' + e, false);
+  }
+}
+
+function tickClock() {
+  document.getElementById('clock').textContent = new Date().toLocaleString();
+}
+
+refreshSummary();
+refreshEvents();
+refreshReleases();
+tickClock();
+setInterval(refreshSummary, POLL_MS);
+setInterval(refreshEvents, POLL_MS);
+setInterval(refreshReleases, POLL_MS);
+setInterval(tickClock, 1000);
+</script>
+
+</body>
+</html>
